@@ -16,16 +16,24 @@
   let GEN_LABELS = {};
 
   let currentBranch = 'all';
-  let viewMode = 'tree'; // 'tree' | 'list'
+  let viewMode = 'tree';
   let showHyp = true;
-  let showSibHints = true;
+  let showSiblings = true;
   let searchTerm = '';
   let selectedId = null;
-  let zoom = window.innerWidth < 600 ? 0.75 : 0.9;
+  let zoom = window.innerWidth < 600 ? 0.72 : 0.88;
   let lastPlaced = {};
   let didDrag = false;
 
-  const CARD_W = 186, CARD_H = 88, X_GAP = 18, Y_GAP = 54, LEFT_GUTTER = 28, TOP_PAD = 26;
+  const DIRECT_W = 176;
+  const SIB_W = 152;
+  const CARD_H = 82;
+  const SIB_GAP = 12;
+  const COUPLE_GAP = 26;
+  const BRANCH_GAP = 32;
+  const Y_STEP = 138;
+  const LEFT_GUTTER = 28;
+  const TOP_PAD = 34;
 
   // Theme initialization
   const savedTheme = localStorage.getItem(THEME_KEY);
@@ -43,19 +51,10 @@
   async function decryptVault(vaultObj, passphrase) {
     const enc = new TextEncoder();
     const keyMaterial = await crypto.subtle.importKey(
-      'raw',
-      enc.encode(passphrase),
-      { name: 'PBKDF2' },
-      false,
-      ['deriveKey']
+      'raw', enc.encode(passphrase), { name: 'PBKDF2' }, false, ['deriveKey']
     );
     const aesKey = await crypto.subtle.deriveKey(
-      {
-        name: 'PBKDF2',
-        salt: b64ToBytes(vaultObj.salt),
-        iterations: vaultObj.iterations || 600000,
-        hash: 'SHA-256'
-      },
+      { name: 'PBKDF2', salt: b64ToBytes(vaultObj.salt), iterations: vaultObj.iterations || 600000, hash: 'SHA-256' },
       keyMaterial,
       { name: 'AES-GCM', length: 256 },
       false,
@@ -108,19 +107,16 @@
     }
   }
 
-  // Lock screen wiring
   document.getElementById('unlockForm').addEventListener('submit', e => {
     e.preventDefault();
     const pass = document.getElementById('passInput').value;
     const remember = document.getElementById('rememberCheck').checked;
     if (pass) tryUnlock(pass, remember);
   });
-
   document.getElementById('togglePassBtn').addEventListener('click', () => {
     const inp = document.getElementById('passInput');
     inp.type = inp.type === 'password' ? 'text' : 'password';
   });
-
   document.getElementById('lockBtn').addEventListener('click', () => {
     try { localStorage.removeItem(STORAGE_KEY); } catch {}
     DATA = null; PEOPLE = {};
@@ -130,130 +126,248 @@
     document.getElementById('passInput').focus();
   });
 
-  // Tree Layout
-  function getVisibleParents(id) {
+  // -----------------------------------------------------------
+  // Zero-Crossing Bottom-Up Pedigree + Siblings Layout Engine
+  // -----------------------------------------------------------
+  function isVisible(id) {
     const p = PEOPLE[id];
-    if (!p || !p.parents) return [];
-    return p.parents.filter(pid => PEOPLE[pid] && (showHyp || PEOPLE[pid].status !== 'hyp'));
+    if (!p) return false;
+    if (!showHyp && p.status === 'hyp') return false;
+    return true;
+  }
+
+  function cardWidth(id) {
+    const p = PEOPLE[id];
+    return (p && p.direct) ? DIRECT_W : SIB_W;
+  }
+
+  function shiftBlock(block, dx) {
+    block.nodes.forEach(n => { n.x += dx; });
+    block.edges.forEach(e => {
+      if (typeof e.x1 === 'number') e.x1 += dx;
+      if (typeof e.x2 === 'number') e.x2 += dx;
+      if (typeof e.stemX === 'number') e.stemX += dx;
+      if (Array.isArray(e.childXs)) e.childXs = e.childXs.map(v => v + dx);
+    });
+    if (typeof block.coupleMidX === 'number') block.coupleMidX += dx;
+    if (typeof block.anchorX === 'number') block.anchorX += dx;
+  }
+
+  function layoutCoupleBlock(leftId, rightId) {
+    const L = layoutPersonBlock(leftId, 'left');
+    const R = layoutPersonBlock(rightId, 'right');
+    const offsetR = L.width + COUPLE_GAP;
+    shiftBlock(R, offsetR);
+
+    const pL = PEOPLE[leftId];
+    const coupleMidX = L.width + COUPLE_GAP / 2;
+    const coupleGen = pL.gen;
+
+    const edges = [
+      ...L.edges,
+      ...R.edges,
+      {
+        kind: 'couple',
+        gen: coupleGen,
+        x1: L.width,
+        x2: offsetR,
+        status: (PEOPLE[leftId].status === 'hyp' || PEOPLE[rightId].status === 'hyp') ? 'hyp' : 'direct'
+      }
+    ];
+
+    return {
+      width: offsetR + R.width,
+      nodes: [...L.nodes, ...R.nodes],
+      edges,
+      coupleMidX,
+      coupleGen,
+      topGen: Math.max(L.topGen, R.topGen)
+    };
+  }
+
+  function layoutPersonBlock(personId, side) {
+    const p = PEOPLE[personId];
+    const sibs = showSiblings
+      ? (p.siblings || []).filter(sid => isVisible(sid))
+      : [];
+
+    // Order siblings so personId touches their spouse with ZERO crossings
+    const rowIds = side === 'left' ? [...sibs, personId] : [personId, ...sibs];
+    const rowWidths = rowIds.map(cardWidth);
+    const rowW = rowWidths.reduce((a, b) => a + b, 0) + SIB_GAP * Math.max(0, rowIds.length - 1);
+
+    let upper = null;
+    let upperKind = null;
+    let hypSubBlocks = [];
+
+    if (p.parentCouple && isVisible(p.parentCouple[0]) && isVisible(p.parentCouple[1])) {
+      upper = layoutCoupleBlock(p.parentCouple[0], p.parentCouple[1]);
+      upperKind = 'couple';
+    } else if (p.parentSingle && isVisible(p.parentSingle)) {
+      upper = layoutPersonBlock(p.parentSingle, side);
+      upperKind = 'single';
+    } else if (showHyp && p.hypBranches && p.hypBranches.length) {
+      const visHyps = p.hypBranches.filter(isVisible);
+      if (visHyps.length) {
+        let curX = 0;
+        let topGen = p.gen;
+        const nodes = [], edges = [];
+        visHyps.forEach((hid, idx) => {
+          const hb = layoutPersonBlock(hid, idx === 0 ? 'left' : 'right');
+          shiftBlock(hb, curX);
+          hypSubBlocks.push({ id: hid, anchorX: hb.anchorX, gen: PEOPLE[hid].gen });
+          nodes.push(...hb.nodes);
+          edges.push(...hb.edges);
+          topGen = Math.max(topGen, hb.topGen);
+          curX += hb.width + (idx < visHyps.length - 1 ? BRANCH_GAP : 0);
+        });
+        upper = { width: curX, nodes, edges, topGen };
+        upperKind = 'hyp';
+      }
+    }
+
+    const blockW = Math.max(rowW, upper ? upper.width : 0);
+
+    // Flush row toward spouse side when upper is wider; center upper when row is wider!
+    let rowStartX = 0;
+    let upperOffsetX = 0;
+    if (upper) {
+      if (upper.width <= rowW) {
+        rowStartX = 0;
+        upperOffsetX = (rowW - upper.width) / 2;
+      } else {
+        upperOffsetX = 0;
+        rowStartX = (side === 'left') ? (blockW - rowW) : 0;
+      }
+      if (upperOffsetX !== 0) {
+        shiftBlock(upper, upperOffsetX);
+        hypSubBlocks.forEach(hb => { hb.anchorX += upperOffsetX; });
+      }
+    }
+
+    // Place row cards
+    const rowNodes = [];
+    const childXs = [];
+    let rx = rowStartX;
+    let anchorX = 0;
+    rowIds.forEach((rid, idx) => {
+      const w = rowWidths[idx];
+      rowNodes.push({ id: rid, person: PEOPLE[rid], x: rx, gen: PEOPLE[rid].gen, w, h: CARD_H });
+      const cx = rx + w / 2;
+      childXs.push(cx);
+      if (rid === personId) anchorX = cx;
+      rx += w + SIB_GAP;
+    });
+
+    const edges = upper ? [...upper.edges] : [];
+    const nodes = upper ? [...upper.nodes, ...rowNodes] : rowNodes;
+
+    // Connect upper down to EVERY card in rowIds
+    if (upperKind === 'couple') {
+      edges.push({
+        kind: 'forkDown',
+        fromGen: upper.coupleGen,
+        fromCoupleMid: true,
+        toGen: p.gen,
+        stemX: upper.coupleMidX,
+        childXs,
+        status: p.status === 'hyp' ? 'hyp' : (p.status === 'doc' ? 'doc' : 'prob')
+      });
+    } else if (upperKind === 'single') {
+      edges.push({
+        kind: 'forkDown',
+        fromGen: PEOPLE[p.parentSingle].gen,
+        fromCoupleMid: false,
+        toGen: p.gen,
+        stemX: upper.anchorX,
+        childXs,
+        status: p.status === 'hyp' ? 'hyp' : (p.status === 'doc' ? 'doc' : 'prob')
+      });
+    } else if (upperKind === 'hyp') {
+      hypSubBlocks.forEach(hb => {
+        edges.push({
+          kind: 'hypLink',
+          fromGen: hb.gen,
+          toGen: p.gen,
+          x1: hb.anchorX,
+          x2: anchorX
+        });
+      });
+    }
+
+    return {
+      width: blockW,
+      nodes,
+      edges,
+      anchorX,
+      topGen: upper ? upper.topGen : p.gen
+    };
   }
 
   function computeLayout() {
-    const placed = {}, edges = [];
-
-    function measureSubtree(id) {
-      const pIds = getVisibleParents(id);
-      if (!pIds.length) return CARD_W;
-      return Math.max(CARD_W, pIds.reduce((acc, pid, i) => acc + measureSubtree(pid) + (i ? X_GAP : 0), 0));
-    }
-
-    function placeAncestors(id, leftX, maxGen) {
-      const p = PEOPLE[id], pIds = getVisibleParents(id), subW = measureSubtree(id);
-      let centerX;
-      if (!pIds.length) {
-        centerX = leftX + subW / 2;
-      } else {
-        const widths = pIds.map(measureSubtree);
-        const totalW = widths.reduce((a, b) => a + b, 0) + X_GAP * (pIds.length - 1);
-        let curX = leftX + (subW - totalW) / 2;
-        const centers = pIds.map((pid, i) => {
-          const c = placeAncestors(pid, curX, maxGen);
-          curX += widths[i] + X_GAP;
-          return c;
-        });
-        centerX = (Math.min(...centers) + Math.max(...centers)) / 2;
-      }
-      const y = TOP_PAD + (maxGen - p.gen) * (CARD_H + Y_GAP);
-      placed[id] = { id, person: p, x: centerX - CARD_W / 2, y, w: CARD_W, h: CARD_H };
-      pIds.forEach(pid => edges.push({ kind: 'childToParent', child: id, parent: pid, status: PEOPLE[pid].status }));
-      return centerX;
-    }
-
     const branchObj = BRANCHES.find(b => b.id === currentBranch) || BRANCHES[0];
+    const [leftParentId, rightParentId] = branchObj.rootCouple;
+    const topBlock = layoutCoupleBlock(leftParentId, rightParentId);
 
-    if (branchObj.mode === 'full') {
-      const maxGen = 7;
-      const wMatGf = measureSubtree('mat_gf'), wMatGm = measureSubtree('mat_gm');
-      const wPatGf = measureSubtree('pat_gf'), wPatGm = measureSubtree('pat_gm');
-      const matGap = 24, patGap = 24, halfGap = 64;
-      const matTopW = wMatGf + matGap + wMatGm, patTopW = wPatGf + patGap + wPatGm;
-      const minHalfW = CARD_W * 2 + 28;
-      const leftHalfW = Math.max(matTopW, minHalfW), rightHalfW = Math.max(patTopW, minHalfW);
+    const rootKids = (branchObj.rootChildren || []).filter(isVisible);
+    const kidWidths = rootKids.map(cardWidth);
+    const kidsRowW = kidWidths.reduce((a, b) => a + b, 0) + SIB_GAP * Math.max(0, rootKids.length - 1);
 
-      const startX = LEFT_GUTTER;
-      const matOffset = startX + (leftHalfW - matTopW) / 2;
-      placeAncestors('mat_gf', matOffset, maxGen);
-      placeAncestors('mat_gm', matOffset + wMatGf + matGap, maxGen);
+    const stemX = topBlock.coupleMidX;
+    let kx = stemX - kidsRowW / 2;
+    const kidNodes = [];
+    const kidXs = [];
+    rootKids.forEach((kidId, idx) => {
+      const w = kidWidths[idx];
+      kidNodes.push({ id: kidId, person: PEOPLE[kidId], x: kx, gen: PEOPLE[kidId].gen, w, h: CARD_H });
+      kidXs.push(kx + w / 2);
+      kx += w + SIB_GAP;
+    });
 
-      const patStart = startX + leftHalfW + halfGap;
-      const patOffset = patStart + (rightHalfW - patTopW) / 2;
-      placeAncestors('pat_gf', patOffset, maxGen);
-      placeAncestors('pat_gm', patOffset + wPatGf + patGap, maxGen);
+    const allNodes = [...topBlock.nodes, ...kidNodes];
+    const allEdges = [
+      ...topBlock.edges,
+      ...(rootKids.length ? [{
+        kind: 'forkDown',
+        fromGen: topBlock.coupleGen,
+        fromCoupleMid: true,
+        toGen: PEOPLE[rootKids[0]].gen,
+        stemX,
+        childXs: kidXs,
+        status: 'direct'
+      }] : [])
+    ];
 
-      edges.push({ kind: 'couple', a: 'mat_gf', b: 'mat_gm' });
-      edges.push({ kind: 'couple', a: 'pat_gf', b: 'pat_gm' });
-
-      const yGen2 = TOP_PAD + (maxGen - 2) * (CARD_H + Y_GAP);
-      const centerSeam = startX + leftHalfW + halfGap / 2;
-
-      const motherX = centerSeam - 16 - CARD_W;
-      const uncleX = motherX - 20 - CARD_W;
-      const fatherX = centerSeam + 16;
-      const auntX = fatherX + CARD_W + 20;
-
-      placed.uncle_mat = { id: 'uncle_mat', person: PEOPLE.uncle_mat, x: uncleX,  y: yGen2, w: CARD_W, h: CARD_H };
-      placed.mother    = { id: 'mother',    person: PEOPLE.mother,    x: motherX, y: yGen2, w: CARD_W, h: CARD_H };
-      placed.father    = { id: 'father',    person: PEOPLE.father,    x: fatherX, y: yGen2, w: CARD_W, h: CARD_H };
-      placed.aunt_pat  = { id: 'aunt_pat',  person: PEOPLE.aunt_pat,  x: auntX,   y: yGen2, w: CARD_W, h: CARD_H };
-
-      edges.push({ kind: 'couple', a: 'mother', b: 'father' });
-      edges.push({ kind: 'coupleToChildren', pA: 'mat_gf', pB: 'mat_gm', children: ['uncle_mat', 'mother'] });
-      edges.push({ kind: 'coupleToChildren', pA: 'pat_gf', pB: 'pat_gm', children: ['father', 'aunt_pat'] });
-
-      const yGen1 = TOP_PAD + (maxGen - 1) * (CARD_H + Y_GAP);
-      placed.me     = { id: 'me',     person: PEOPLE.me,     x: centerSeam - 12 - CARD_W, y: yGen1, w: CARD_W, h: CARD_H };
-      placed.sister = { id: 'sister', person: PEOPLE.sister, x: centerSeam + 12,          y: yGen1, w: CARD_W, h: CARD_H };
-      edges.push({ kind: 'coupleToChildren', pA: 'mother', pB: 'father', children: ['me', 'sister'] });
-    } else {
-      const rootId = branchObj.root;
-      let maxGen = PEOPLE[rootId].gen;
-      (function walk(id) { maxGen = Math.max(maxGen, PEOPLE[id].gen); getVisibleParents(id).forEach(walk); })(rootId);
-      placeAncestors(rootId, LEFT_GUTTER, maxGen);
-
-      if (rootId === 'mother' && placed.mother) {
-        const m = placed.mother;
-        placed.uncle_mat = { id: 'uncle_mat', person: PEOPLE.uncle_mat, x: m.x - CARD_W - 22, y: m.y, w: CARD_W, h: CARD_H };
-        edges.push({ kind: 'couple', a: 'mat_gf', b: 'mat_gm' });
-        edges.push({ kind: 'coupleToChildren', pA: 'mat_gf', pB: 'mat_gm', children: ['uncle_mat', 'mother'] });
-        for (let i = edges.length - 1; i >= 0; i--) {
-          if (edges[i].kind === 'childToParent' && edges[i].child === 'mother') edges.splice(i, 1);
-        }
-      }
-      if (rootId === 'father' && placed.father) {
-        const f = placed.father;
-        placed.aunt_pat = { id: 'aunt_pat', person: PEOPLE.aunt_pat, x: f.x + CARD_W + 22, y: f.y, w: CARD_W, h: CARD_H };
-        edges.push({ kind: 'couple', a: 'pat_gf', b: 'pat_gm' });
-        edges.push({ kind: 'coupleToChildren', pA: 'pat_gf', pB: 'pat_gm', children: ['father', 'aunt_pat'] });
-        for (let i = edges.length - 1; i >= 0; i--) {
-          if (edges[i].kind === 'childToParent' && edges[i].child === 'father') edges.splice(i, 1);
-        }
-      }
-    }
-
-    const allNodes = Object.values(placed);
+    // Normalize X so minX >= LEFT_GUTTER
     const minX = Math.min(...allNodes.map(n => n.x));
-    if (minX < LEFT_GUTTER) {
-      const dx = LEFT_GUTTER - minX;
+    const dx = LEFT_GUTTER - minX;
+    if (dx !== 0) {
       allNodes.forEach(n => { n.x += dx; });
+      allEdges.forEach(e => {
+        if (typeof e.x1 === 'number') e.x1 += dx;
+        if (typeof e.x2 === 'number') e.x2 += dx;
+        if (typeof e.stemX === 'number') e.stemX += dx;
+        if (Array.isArray(e.childXs)) e.childXs = e.childXs.map(v => v + dx);
+      });
     }
-    const totalW = Math.max(...allNodes.map(n => n.x + n.w)) + 40;
-    const totalH = Math.max(...allNodes.map(n => n.y + n.h)) + 80;
-    return { placed, allNodes, edges, totalW, totalH };
+
+    // Compute Y from generations (highest gen at top, lowest gen at bottom!)
+    const maxGen = Math.max(...allNodes.map(n => n.gen));
+    const genToY = g => TOP_PAD + (maxGen - g) * Y_STEP;
+    allNodes.forEach(n => { n.y = genToY(n.gen); });
+
+    const placed = {};
+    allNodes.forEach(n => { placed[n.id] = n; });
+
+    const totalW = Math.max(...allNodes.map(n => n.x + n.w)) + 44;
+    const totalH = Math.max(...allNodes.map(n => n.y + n.h)) + 90;
+    return { placed, allNodes, allEdges, totalW, totalH, genToY };
   }
 
   function matchesSearch(p) {
     if (!searchTerm) return false;
     const q = searchTerm.toLowerCase();
-    return [p.name, p.dates, p.place, p.role, p.notes, p.sibShort, ...(p.siblings || [])]
+    return [p.name, p.dates, p.place, p.role, p.notes, p.archive]
       .filter(Boolean).join(' ').toLowerCase().includes(q);
   }
 
@@ -277,7 +391,7 @@
   }
 
   function renderTree() {
-    const { placed, allNodes, edges, totalW, totalH } = computeLayout();
+    const { placed, allNodes, allEdges, totalW, totalH, genToY } = computeLayout();
     const wrapper = document.getElementById('canvasWrapper');
     const inner = document.getElementById('canvasInner');
     inner.style.width = totalW + 'px';
@@ -286,9 +400,7 @@
     wrapper.style.width = Math.ceil(totalW * zoom + 40) + 'px';
     wrapper.style.height = Math.ceil(totalH * zoom + 40) + 'px';
 
-    const gensPresent = [...new Set(allNodes.map(n => n.person.gen))].sort((a, b) => b - a);
-    const genYMap = {};
-    allNodes.forEach(n => { genYMap[n.person.gen] = n.y; });
+    const gensPresent = [...new Set(allNodes.map(n => n.gen))].sort((a, b) => b - a);
 
     const svg = document.getElementById('treeSvg');
     svg.setAttribute('width', totalW);
@@ -296,52 +408,59 @@
 
     const parts = [];
     gensPresent.forEach(g => {
-      const gy = genYMap[g] + CARD_H / 2;
-      parts.push(`<line x1="12" y1="${gy}" x2="${totalW - 12}" y2="${gy}" stroke="var(--card-border)" stroke-width="1" stroke-dasharray="2 6" opacity="0.65" />`);
+      const gy = genToY(g) + CARD_H / 2;
+      parts.push(`<line x1="12" y1="${gy}" x2="${totalW - 12}" y2="${gy}" stroke="var(--card-border)" stroke-width="1" stroke-dasharray="2 6" opacity="0.5" />`);
     });
 
-    edges.forEach(e => {
+    allEdges.forEach(e => {
       if (e.kind === 'couple') {
-        const a = placed[e.a], b = placed[e.b];
-        if (!a || !b) return;
-        const x1 = a.x + a.w, y1 = a.y + a.h / 2, x2 = b.x;
-        parts.push(`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y1}" stroke="var(--primary)" stroke-width="2.2" opacity="0.85" />`);
-        parts.push(`<circle cx="${(x1 + x2) / 2}" cy="${y1}" r="3.5" fill="var(--primary)" />`);
-      } else if (e.kind === 'coupleToChildren') {
-        const a = placed[e.pA], b = placed[e.pB];
-        const kids = e.children.map(cid => placed[cid]).filter(Boolean);
-        if (!a || !b || !kids.length) return;
-        const ux = (a.x + a.w + b.x) / 2, uy = a.y + a.h / 2;
-        const midY = a.y + a.h + (kids[0].y - (a.y + a.h)) * 0.5;
-        const xs = kids.map(k => k.x + k.w / 2);
-        parts.push(`<line x1="${ux}" y1="${uy}" x2="${ux}" y2="${midY}" stroke="var(--primary)" stroke-width="2" opacity="0.85" />`);
-        parts.push(`<line x1="${Math.min(...xs, ux)}" y1="${midY}" x2="${Math.max(...xs, ux)}" y2="${midY}" stroke="var(--primary)" stroke-width="2" opacity="0.85" />`);
-        kids.forEach(k => parts.push(`<line x1="${k.x + k.w / 2}" y1="${midY}" x2="${k.x + k.w / 2}" y2="${k.y}" stroke="var(--primary)" stroke-width="2" opacity="0.85" />`));
-      } else if (e.kind === 'childToParent') {
-        const ch = placed[e.child], pa = placed[e.parent];
-        if (!ch || !pa) return;
-        const meta = STATUS_META[e.status] || STATUS_META.unk;
-        const x1 = ch.x + ch.w / 2, y1 = ch.y, x2 = pa.x + pa.w / 2, y2 = pa.y + pa.h, midY = (y1 + y2) / 2;
-        parts.push(`<path d="M ${x1} ${y1} L ${x1} ${midY} L ${x2} ${midY} L ${x2} ${y2}" fill="none" stroke="${meta.color}" stroke-width="1.9" ${meta.dash ? `stroke-dasharray="${meta.dash}"` : ''} opacity="0.85" />`);
+        const y = genToY(e.gen) + CARD_H / 2;
+        const col = e.status === 'hyp' ? 'var(--hyp)' : 'var(--primary)';
+        const dash = e.status === 'hyp' ? 'stroke-dasharray="4 3"' : '';
+        parts.push(`<line x1="${e.x1}" y1="${y}" x2="${e.x2}" y2="${y}" stroke="${col}" stroke-width="2.4" ${dash} opacity="0.9" />`);
+        parts.push(`<circle cx="${(e.x1 + e.x2) / 2}" cy="${y}" r="4" fill="${col}" />`);
+      } else if (e.kind === 'forkDown') {
+        const yStart = e.fromCoupleMid ? (genToY(e.fromGen) + CARD_H / 2) : (genToY(e.fromGen) + CARD_H);
+        const yChildTop = genToY(e.toGen);
+        const yBar = yChildTop - 24;
+        const col = e.status === 'hyp' ? 'var(--hyp)'
+          : e.status === 'doc' ? 'var(--doc)'
+          : e.status === 'direct' ? 'var(--primary)'
+          : 'var(--prob)';
+        const dash = e.status === 'hyp' ? 'stroke-dasharray="4 4"' : '';
+
+        // Vertical trunk down from couple dot (or single parent) to sibling horizontal bar
+        parts.push(`<line x1="${e.stemX}" y1="${yStart}" x2="${e.stemX}" y2="${yBar}" stroke="${col}" stroke-width="2" ${dash} opacity="0.85" />`);
+        // Horizontal sibling bar
+        const minCx = Math.min(e.stemX, ...e.childXs);
+        const maxCx = Math.max(e.stemX, ...e.childXs);
+        parts.push(`<line x1="${minCx}" y1="${yBar}" x2="${maxCx}" y2="${yBar}" stroke="${col}" stroke-width="2" ${dash} opacity="0.85" />`);
+        // Vertical drop to EVERY sibling and direct ancestor
+        e.childXs.forEach(cx => {
+          parts.push(`<line x1="${cx}" y1="${yBar}" x2="${cx}" y2="${yChildTop}" stroke="${col}" stroke-width="2" ${dash} opacity="0.85" />`);
+        });
+      } else if (e.kind === 'hypLink') {
+        const y1 = genToY(e.fromGen) + CARD_H;
+        const y2 = genToY(e.toGen);
+        const yMid = (y1 + y2) / 2;
+        parts.push(`<path d="M ${e.x1} ${y1} L ${e.x1} ${yMid} L ${e.x2} ${yMid} L ${e.x2} ${y2}" fill="none" stroke="var(--hyp)" stroke-width="2" stroke-dasharray="5 4" opacity="0.9" />`);
       }
     });
     svg.innerHTML = parts.join('');
 
     const labelsHtml = gensPresent.map(g =>
-      `<div style="left:8px; top:${genYMap[g] - 20}px;" class="gen-label">${esc(GEN_LABELS[String(g)] || ('Покоління ' + g))}</div>`
+      `<div style="left:8px; top:${genToY(g) - 22}px;" class="gen-label">${esc(GEN_LABELS[String(g)] || ('Покоління ' + g))}</div>`
     ).join('');
 
     const nodesHtml = allNodes.map(n => {
       const p = n.person, meta = STATUS_META[p.status] || STATUS_META.unk;
       const cls = [
         'node-card', meta.cls,
+        p.direct ? 'direct-card' : 'sib-card',
         n.id === 'me' ? 'self-card' : '',
         n.id === selectedId ? 'selected' : '',
         matchesSearch(p) ? 'hit' : ''
       ].filter(Boolean).join(' ');
-      const subLine = (showSibHints && p.sibShort)
-        ? `<div class="node-sib">${esc(p.sibShort)}</div>`
-        : `<div class="node-line">${esc(p.place || '')}</div>`;
       return `
         <div data-id="${esc(n.id)}" style="left:${n.x}px; top:${n.y}px; width:${n.w}px; height:${n.h}px;" class="${cls}">
           <div class="node-top">
@@ -350,7 +469,7 @@
           </div>
           <div class="node-meta">
             <div class="node-line">${esc(p.dates || '')}</div>
-            ${subLine}
+            <div class="node-line">${esc(p.place || '')}</div>
           </div>
         </div>
       `;
@@ -370,13 +489,10 @@
 
   function renderListView() {
     const { allNodes } = computeLayout();
-    const filtered = searchTerm
-      ? allNodes.filter(n => matchesSearch(n.person))
-      : allNodes;
+    const filtered = searchTerm ? allNodes.filter(n => matchesSearch(n.person)) : allNodes;
     const byGen = {};
     filtered.forEach(n => {
-      const g = n.person.gen;
-      (byGen[g] = byGen[g] || []).push(n.person);
+      (byGen[n.gen] = byGen[n.gen] || []).push(n.person);
     });
     const gens = Object.keys(byGen).map(Number).sort((a, b) => a - b);
     const listEl = document.getElementById('listViewport');
@@ -391,14 +507,13 @@
           ${byGen[g].map(p => {
             const meta = STATUS_META[p.status] || STATUS_META.unk;
             return `
-              <button type="button" data-id="${esc(p.id)}" class="list-card ${meta.cls}">
+              <button type="button" data-id="${esc(p.id)}" class="list-card ${meta.cls} ${p.direct ? 'direct-card' : 'sib-card'}">
                 <div class="node-top">
                   <span class="node-name">${esc(p.name)}</span>
                   <span class="badge ${meta.badge}">${esc(meta.label)}</span>
                 </div>
                 <div class="node-line">${esc(p.dates || '')}</div>
                 <div class="node-line">${esc(p.place || '')}</div>
-                ${(showSibHints && p.sibShort) ? `<div class="node-sib">${esc(p.sibShort)}</div>` : ''}
               </button>
             `;
           }).join('')}
@@ -414,6 +529,27 @@
   // Native Dialog
   const dialog = document.getElementById('personDialog');
 
+  function getParentIds(p) {
+    const ids = [];
+    if (p.parentCouple) ids.push(...p.parentCouple);
+    if (p.parentSingle) ids.push(p.parentSingle);
+    if (p.hypBranches) ids.push(...p.hypBranches);
+    return ids.filter(id => PEOPLE[id]);
+  }
+
+  function getSiblingObjects(p) {
+    // Collect siblings either from p.siblings or from shared parents
+    const set = new Set(p.siblings || []);
+    if (p.parentCouple) {
+      const f = PEOPLE[p.parentCouple[0]];
+      if (f && f.children) f.children.forEach(cid => { if (cid !== p.id) set.add(cid); });
+    } else if (p.parentSingle) {
+      const par = PEOPLE[p.parentSingle];
+      if (par && par.children) par.children.forEach(cid => { if (cid !== p.id) set.add(cid); });
+    }
+    return [...set].map(id => PEOPLE[id]).filter(Boolean);
+  }
+
   function openPersonDialog(id) {
     const p = PEOPLE[id];
     if (!p) return;
@@ -426,8 +562,9 @@
       <span>${esc(GEN_LABELS[String(p.gen)] || ('Покоління ' + p.gen))}</span>
     `;
 
-    const parents = (p.parents || []).map(pid => PEOPLE[pid]).filter(Boolean);
+    const parents = getParentIds(p).map(pid => PEOPLE[pid]);
     const children = (p.children || []).map(cid => PEOPLE[cid]).filter(Boolean);
+    const sibs = getSiblingObjects(p);
 
     document.getElementById('modalBody').innerHTML = `
       <div>
@@ -440,14 +577,9 @@
         ${p.archive ? `<div><span class="d-label">Архів:</span> <span class="d-mono">${esc(p.archive)}</span></div>` : ''}
       </div>
       ${p.notes ? `<div><h3 class="d-sec-title">Факти й пояснення</h3><p class="d-notes">${esc(p.notes)}</p></div>` : ''}
-      ${(p.siblings && p.siblings.length) ? `
-        <div>
-          <h3 class="d-sec-title">Брати та сестри (${p.siblings.length})</h3>
-          <ul class="d-list">${p.siblings.map(s => `<li>${esc(s)}</li>`).join('')}</ul>
-        </div>` : ''}
       ${parents.length ? `
         <div>
-          <h3 class="d-sec-title">Батьки / кандидати</h3>
+          <h3 class="d-sec-title">Батьки / кандидати (вище на дереві)</h3>
           <div class="d-jumps">
             ${parents.map(par => {
               const pm = STATUS_META[par.status] || STATUS_META.unk;
@@ -455,9 +587,19 @@
             }).join('')}
           </div>
         </div>` : ''}
+      ${sibs.length ? `
+        <div>
+          <h3 class="d-sec-title">Брати та сестри (${sibs.length})</h3>
+          <div class="d-jumps">
+            ${sibs.map(s => {
+              const sm = STATUS_META[s.status] || STATUS_META.unk;
+              return `<button type="button" data-jump="${esc(s.id)}" class="jump-btn"><span>↔ ${esc(s.name)}</span><span class="badge ${sm.badge}">${esc(sm.label)}</span></button>`;
+            }).join('')}
+          </div>
+        </div>` : ''}
       ${children.length ? `
         <div>
-          <h3 class="d-sec-title">Діти</h3>
+          <h3 class="d-sec-title">Діти (нижче на дереві)</h3>
           <div class="d-jumps">
             ${children.map(ch => {
               const cm = STATUS_META[ch.status] || STATUS_META.unk;
@@ -481,7 +623,6 @@
     if (!dialog.open) dialog.showModal();
   }
 
-  // Safari fallback for closedby="any"
   if (!('closedBy' in HTMLDialogElement.prototype)) {
     dialog.addEventListener('click', event => {
       if (event.target !== dialog) return;
@@ -496,7 +637,8 @@
   function scrollToRoot(placed) {
     const vp = document.getElementById('treeViewport');
     const branchObj = BRANCHES.find(b => b.id === currentBranch) || BRANCHES[0];
-    const node = placed[branchObj.mode === 'full' ? 'me' : branchObj.root];
+    const targetId = (branchObj.rootChildren && branchObj.rootChildren[0]) || branchObj.rootCouple[0];
+    const node = placed[targetId];
     if (!node) return;
     vp.scrollTo({
       left: Math.max(0, (node.x + node.w / 2) * zoom + 20 - vp.clientWidth / 2),
@@ -522,7 +664,7 @@
     }
   }
 
-  // Header & controls wiring
+  // Header & controls
   const topHeader = document.getElementById('topHeader');
   const filtersDrawer = document.getElementById('filtersDrawer');
   const filtersBtn = document.getElementById('toggleFiltersBtn');
@@ -536,12 +678,10 @@
     filtersArrow.textContent = nowHidden ? '▾' : '▴';
   });
   document.getElementById('hideHeaderBtn').addEventListener('click', () => {
-    topHeader.hidden = true;
-    showHeaderBtn.hidden = false;
+    topHeader.hidden = true; showHeaderBtn.hidden = false;
   });
   showHeaderBtn.addEventListener('click', () => {
-    topHeader.hidden = false;
-    showHeaderBtn.hidden = true;
+    topHeader.hidden = false; showHeaderBtn.hidden = true;
   });
   document.getElementById('viewModeBtn').addEventListener('click', () => {
     viewMode = viewMode === 'tree' ? 'list' : 'tree';
@@ -556,7 +696,7 @@
   });
 
   document.getElementById('toggleHyp').addEventListener('change', e => { showHyp = e.target.checked; renderAll(false); });
-  document.getElementById('toggleSibHints').addEventListener('change', e => { showSibHints = e.target.checked; renderAll(false); });
+  document.getElementById('toggleSibHints').addEventListener('change', e => { showSiblings = e.target.checked; renderAll(false); });
   document.getElementById('searchInput').addEventListener('input', e => { searchTerm = e.target.value.trim(); renderAll(false); });
 
   document.getElementById('zoomIn').addEventListener('click', () => {
@@ -565,7 +705,7 @@
     lastPlaced = renderTree();
   });
   document.getElementById('zoomOut').addEventListener('click', () => {
-    zoom = Math.max(0.4, Math.round((zoom - 0.1) * 10) / 10);
+    zoom = Math.max(0.35, Math.round((zoom - 0.1) * 10) / 10);
     document.getElementById('zoomLabel').textContent = Math.round(zoom * 100) + '%';
     lastPlaced = renderTree();
   });
@@ -593,9 +733,7 @@
     setTimeout(() => { didDrag = false; }, 0);
   });
 
-  // Auto-unlock if saved on this device
+  // Auto-unlock if saved locally
   const saved = localStorage.getItem(STORAGE_KEY);
-  if (saved) {
-    tryUnlock(saved, true);
-  }
+  if (saved) tryUnlock(saved, true);
 })();

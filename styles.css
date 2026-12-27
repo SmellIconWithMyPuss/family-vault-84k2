@@ -308,7 +308,9 @@ html, body {
   transition: transform 0.12s ease, box-shadow 0.12s ease;
 }
 .node-card:hover { transform: translateY(-2px); box-shadow: 0 6px 16px rgba(0, 0, 0, 0.14); z-index: 10; }
-.node-card.self-card { box-shadow: 0 0 0 2px var(--primary); }
+.node-card.direct-card { background: var(--card); }
+.node-card.sib-card { background: color-mix(in srgb, var(--card) 82%, var(--secondary)); opacity: 0.94; }
+.node-card.self-card { box-shadow: 0 0 0 2.5px var(--primary); }
 .node-card.selected { box-shadow: 0 0 0 2.5px var(--primary); z-index: 12; }
 .node-card.hit { box-shadow: 0 0 0 2.5px var(--mem); z-index: 12; }
 
