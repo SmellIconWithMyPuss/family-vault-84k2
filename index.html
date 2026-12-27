@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="robots" content="noindex, nofollow, noarchive, nosnippet" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Приватний архів</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Lock Screen (visible until AES-256-GCM decryption succeeds) -->
+  <section id="lockScreen" class="lock-screen" aria-label="Вхід до приватного архіву">
+    <div class="lock-card">
+      <div class="lock-icon" aria-hidden="true">🔒</div>
+      <h1 class="lock-title">Приватний архів</h1>
+      <p class="lock-sub">Усі дані зашифровано (AES-256-GCM). Введіть пароль, щоб розшифрувати дерево локально на вашому пристрої.</p>
+      <form id="unlockForm" class="lock-form" autocomplete="on">
+        <input type="text" name="username" value="private-tree" autocomplete="username" class="sr-only" tabindex="-1" aria-hidden="true" />
+        <label for="passInput" class="sr-only">Пароль</label>
+        <div class="pass-wrap">
+          <input id="passInput" name="password" type="password" autocomplete="current-password"
+                 placeholder="Введіть пароль..." required autofocus />
+          <button id="togglePassBtn" type="button" class="icon-btn" aria-label="Показати або сховати пароль">👁</button>
+        </div>
+        <label class="remember-row">
+          <input id="rememberCheck" type="checkbox" checked />
+          <span>Запам'ятати на цьому пристрої</span>
+        </label>
+        <button id="unlockBtn" type="submit" class="primary-btn">Відкрити</button>
+        <p id="lockError" class="lock-error" role="alert" hidden></p>
+      </form>
+    </div>
+  </section>
+
+  <!-- App Shell (mounted only after decryption) -->
+  <div id="appShell" class="app-shell" hidden>
+    <!-- Ultra-slim Collapsible Header -->
+    <header id="topHeader" class="top-header">
+      <div class="header-bar">
+        <div class="header-left">
+          <span class="app-title">Родовід</span>
+          <span id="activeBranchPill" class="pill">Усе дерево</span>
+        </div>
+        <div class="header-actions">
+          <button id="viewModeBtn" type="button" class="chip-btn" title="Перемкнути вигляд: Дерево або Список">☰ Список</button>
+          <button id="toggleFiltersBtn" type="button" class="chip-btn" aria-expanded="false">Фільтри <span id="filtersArrow">▾</span></button>
+          <button id="themeBtn" type="button" class="chip-btn" title="Змінити тему">◐</button>
+          <button id="hideHeaderBtn" type="button" class="chip-btn" title="Сховати панель">▲</button>
+        </div>
+      </div>
+
+      <div id="filtersDrawer" class="filters-drawer" hidden>
+        <div id="branchTabs" class="branch-tabs"></div>
+        <div class="filters-row">
+          <input id="searchInput" type="search" placeholder="Пошук імені, села..." class="search-input" />
+          <label class="check-label"><input id="toggleHyp" type="checkbox" checked /> Гіпотези</label>
+          <label class="check-label"><input id="toggleSibHints" type="checkbox" checked /> Брати/сестри</label>
+          <button id="lockBtn" type="button" class="chip-btn danger-btn">🔒 Вийти</button>
+        </div>
+        <div class="legend-row">
+          <span class="leg-item"><i class="dot status-doc"></i>Документ</span>
+          <span class="leg-item"><i class="dot status-prob"></i>Імовірно</span>
+          <span class="leg-item"><i class="dot status-mem"></i>Спогад</span>
+          <span class="leg-item"><i class="dot status-hyp"></i>Гіпотеза</span>
+          <span class="leg-item"><i class="dot status-unk"></i>Невідомо</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Floating Reopen Header Pill -->
+    <button id="showHeaderBtn" type="button" class="floating-open" hidden>☰ Панель ▾</button>
+
+    <!-- Tree Canvas View -->
+    <main id="treeViewport" class="tree-viewport">
+      <div id="canvasWrapper" class="canvas-wrapper">
+        <div id="canvasInner" class="canvas-inner">
+          <svg id="treeSvg" class="tree-svg"></svg>
+          <div id="treeNodes" class="tree-nodes"></div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Mobile-friendly List View (alternative for quick browsing on small screens) -->
+    <main id="listViewport" class="list-viewport" hidden></main>
+
+    <!-- Floating Bottom Controls (for Tree mode) -->
+    <div id="floatControls" class="float-controls">
+      <button id="centerMeBtn" type="button" class="float-btn primary-text">↓ До мене</button>
+      <span class="divider"></span>
+      <button id="zoomOut" type="button" class="float-btn" aria-label="Зменшити">−</button>
+      <span id="zoomLabel" class="zoom-label">80%</span>
+      <button id="zoomIn" type="button" class="float-btn" aria-label="Збільшити">+</button>
+    </div>
+  </div>
+
+  <!-- Native Top-Layer Modal Dialog with Light Dismiss + Safari Fallback -->
+  <dialog id="personDialog" closedby="any" aria-labelledby="dialogTitle">
+    <div class="dialog-inner">
+      <div class="dialog-header">
+        <div id="modalHeaderBadges" class="badges-row"></div>
+        <button id="closeModalBtn" type="button" class="chip-btn">✕ Закрити</button>
+      </div>
+      <div id="modalBody" class="dialog-body"></div>
+    </div>
+  </dialog>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
